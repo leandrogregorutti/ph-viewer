@@ -44,6 +44,7 @@ const deviceVersions = new Map();
 const viewers = new Map();
 const lobbies = new Set();
 const pendingHttp = new Map();
+const fileTransfers = new Map();
 
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -195,6 +196,139 @@ const server = http.createServer((req, res) => {
     return;
   }
   
+  // 2d. Iniciar descarga pesada desde Android hacia el navegador
+  const reqFileMatch = pathname.match(/^\/device-file-request\/([^/]+)$/);
+  if (reqFileMatch && req.method === 'POST') {
+    const deviceId = decodeURIComponent(reqFileMatch[1]);
+    const deviceWs = devices.get(deviceId);
+    if (!deviceWs || deviceWs.readyState !== 1) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Dispositivo no conectado' }));
+      return;
+    }
+
+    const bodyChunks = [];
+    req.on('data', (c) => bodyChunks.push(c));
+    req.on('end', () => {
+      try {
+        const { fileName } = JSON.parse(Buffer.concat(bodyChunks).toString() || '{}');
+        if (!fileName) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Falta fileName' }));
+          return;
+        }
+
+        const transferId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const filePath = path.join(APK_TMP_DIR, `dl_${transferId}.tmp`);
+        const proto = req.headers['x-forwarded-proto'] || 'http';
+        const uploadBaseUrl = `${proto}://${req.headers.host}/device-file-chunk/${transferId}`;
+
+        fileTransfers.set(transferId, {
+          status: 'uploading',
+          fileName: path.basename(fileName),
+          filePath,
+          receivedBytes: 0,
+          error: null
+        });
+
+        // Auto-limpieza de seguridad a los 20 minutos
+        setTimeout(() => {
+          fileTransfers.delete(transferId);
+          fs.unlink(filePath, () => {});
+        }, 20 * 60 * 1000);
+
+        deviceWs.send(JSON.stringify({
+          type: 'upload_file_to_server',
+          transferId,
+          fileName,
+          uploadBaseUrl
+        }));
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ transferId }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'JSON inválido' }));
+      }
+    });
+    return;
+  }
+
+  // 2e. Android sube el archivo en bloques de 5 MB
+  const chunkUpMatch = pathname.match(/^\/device-file-chunk\/([a-zA-Z0-9_-]+)$/);
+  if (chunkUpMatch && req.method === 'POST') {
+    const transferId = chunkUpMatch[1];
+    const transfer = fileTransfers.get(transferId);
+    if (!transfer) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Transferencia no encontrada' }));
+      return;
+    }
+
+    const chunkIndex = parseInt(parsedUrl.searchParams.get('chunkIndex') || '0', 10);
+    const isLast = parsedUrl.searchParams.get('isLast') === '1';
+    const writeStream = fs.createWriteStream(transfer.filePath, { flags: chunkIndex === 0 ? 'w' : 'a' });
+
+    req.on('data', (c) => { transfer.receivedBytes += c.length; });
+    req.pipe(writeStream);
+
+    writeStream.on('finish', () => {
+      if (isLast) {
+        transfer.status = 'ready';
+        console.log(`[DL] Archivo listo para navegador (${transfer.fileName}, ${transfer.receivedBytes} bytes)`);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    writeStream.on('error', (err) => {
+      transfer.status = 'error';
+      transfer.error = 'Error escribiendo archivo en servidor';
+      console.error('[DL] Error guardando bloque:', err);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: transfer.error }));
+    });
+    return;
+  }
+
+  // 2f. La web consulta si el archivo ya terminó de subir desde Android
+  const statusMatch = pathname.match(/^\/device-file-status\/([a-zA-Z0-9_-]+)$/);
+  if (statusMatch && req.method === 'GET') {
+    const transfer = fileTransfers.get(statusMatch[1]);
+    if (!transfer) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'error', error: 'Transferencia expirada' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: transfer.status,
+      receivedBytes: transfer.receivedBytes,
+      error: transfer.error
+    }));
+    return;
+  }
+
+  // 2g. El navegador descarga el archivo directo por streaming
+  const dlMatch = pathname.match(/^\/device-file-download\/([a-zA-Z0-9_-]+)$/);
+  if (dlMatch && req.method === 'GET') {
+    const transfer = fileTransfers.get(dlMatch[1]);
+    if (!transfer || transfer.status !== 'ready' || !fs.existsSync(transfer.filePath)) {
+      res.writeHead(404);
+      res.end('Archivo no disponible');
+      return;
+    }
+    const stat = fs.statSync(transfer.filePath);
+    const safeName = transfer.fileName.replace(/["\r\n]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Content-Disposition': `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+    });
+    fs.createReadStream(transfer.filePath).pipe(res);
+    return;
+  }
+
   // 3. Proxy HTTP liviano (/api/<DEVICE_ID>/...) para getArchivos, descargarArchivo, etc.
   const match = req.url.match(/^\/api\/([^/]+)(\/.*)?$/);
   if (!match) {
@@ -306,6 +440,18 @@ wss.on('connection', (ws, req) => {
     ws.on('message', (data) => {
       const text = data.toString();
 
+      if (text.includes('"device_file_error"')) {
+        try {
+          const msg = JSON.parse(text);
+          if (msg.type === 'device_file_error' && fileTransfers.has(msg.transferId)) {
+            const transfer = fileTransfers.get(msg.transferId);
+            transfer.status = 'error';
+            transfer.error = msg.error || 'Error en el dispositivo';
+            return;
+          }
+        } catch (e) {}
+      }
+      
       // Interceptamos respuestas del proxy HTTP antes de reenviarlas al visor WebRTC
       if (text.includes('"http_response"')) {
         try {
