@@ -345,22 +345,27 @@ wss.on('connection', (ws, req) => {
 
   } else if (role === 'viewer') {
     const force = query.force === '1';
-    const existingViewer = viewers.get(id);
+    const clientId = query.clientId || '';
+    ws.clientId = clientId;
 
-    // Si ya hay un visor activo y no se pidió forzar, avisamos y cerramos este intento
-    if (existingViewer && existingViewer.readyState === 1 && !force) {
+    const existingViewer = viewers.get(id);
+    const isSameClient = Boolean(clientId && existingViewer && existingViewer.clientId === clientId);
+
+    // Solo pedimos confirmación si el visor activo es OTRO usuario/pestaña
+    if (existingViewer && existingViewer.readyState === 1 && !isSameClient && !force) {
       ws.send(JSON.stringify({ type: 'viewer_busy' }));
       ws.close(4001, 'Dispositivo ocupado por otro visor');
       return;
     }
 
-    // Si se forzó el ingreso, notificamos y desconectamos al visor anterior
+    // Si había una conexión previa, la cerramos (solo avisamos "session_taken_over" si era otro usuario)
     if (existingViewer && existingViewer !== ws) {
       if (existingViewer.readyState === 1) {
-        existingViewer.send(JSON.stringify({ type: 'session_taken_over' }));
-        existingViewer.close(4002, 'Sesión tomada por otro visor');
+        if (!isSameClient) {
+          existingViewer.send(JSON.stringify({ type: 'session_taken_over' }));
+        }
+        existingViewer.close(4002, isSameClient ? 'Reconexión del mismo visor' : 'Sesión tomada por otro visor');
       }
-      // Avisamos a Android que cierre el WebRTC anterior antes de recibir el nuevo join
       const device = devices.get(id);
       if (device && device.readyState === 1) {
         device.send(JSON.stringify({ type: 'bye' }));
@@ -371,9 +376,17 @@ wss.on('connection', (ws, req) => {
     console.log(`[VISOR] Conectado a: ${id}${force ? ' (forzado)' : ''}`);
 
     ws.on('message', (data) => {
+      const text = data.toString();
       const device = devices.get(id);
       if (device && device.readyState === 1) {
-        device.send(data.toString());
+        device.send(text);
+      }
+
+      // Libera el dispositivo al instante al recibir bye, sin esperar el cierre TCP
+      if (text === '{type:bye}' || text.includes('"bye"')) {
+        if (viewers.get(id) === ws) {
+          viewers.delete(id);
+        }
       }
     });
 
@@ -388,7 +401,6 @@ wss.on('connection', (ws, req) => {
       }
     });
   }
-});
 
 // --- HEARTBEAT (DETECTA CORTES ABRUPTOS DE LUZ O 4G) ---
 const HEARTBEAT_INTERVAL = 30000; // Revisa cada 30 segundos
