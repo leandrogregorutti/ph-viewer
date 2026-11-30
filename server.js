@@ -10,6 +10,35 @@ const PORT = process.env.PORT || 3000;
 const APK_TMP_DIR = path.join(os.tmpdir(), 'ph-viewer-apks');
 fs.mkdirSync(APK_TMP_DIR, { recursive: true });
 
+// --- LIMPIEZA AUTOMÁTICA DE APKS HUÉRFANOS O VIEJOS EN /tmp ---
+const APK_MAX_AGE_MS = 30 * 60 * 1000;      // 30 minutos
+const APK_CLEANUP_INTERVAL = 10 * 60 * 1000; // Revisa cada 10 minutos
+
+function cleanupOldApks() {
+  fs.readdir(APK_TMP_DIR, (err, files) => {
+    if (err) return;
+    const now = Date.now();
+
+    files.forEach((file) => {
+      const fullPath = path.join(APK_TMP_DIR, file);
+      fs.stat(fullPath, (statErr, stats) => {
+        if (statErr) return;
+        if (now - stats.mtimeMs > APK_MAX_AGE_MS) {
+          fs.unlink(fullPath, (unlinkErr) => {
+            if (!unlinkErr) {
+              console.log(`[APK] Limpiado archivo temporal viejo: ${file}`);
+            }
+          });
+        }
+      });
+    });
+  });
+}
+
+// Limpia al arrancar (por si quedaron restos de un reinicio) y luego cada 10 min
+cleanupOldApks();
+const apkCleanupTimer = setInterval(cleanupOldApks, APK_CLEANUP_INTERVAL);
+
 const devices = new Map();
 const viewers = new Map();
 const lobbies = new Set();
@@ -142,17 +171,32 @@ const wss = new WebSocketServer({
   maxPayload: 50 * 1024 * 1024 // Permite respuestas de archivos hasta 50 MB
 });
 
+let broadcastTimer = null;
+
 function broadcastDeviceList() {
-  const payload = JSON.stringify({
-    type: 'device_list',
-    devices: Array.from(devices.keys())
-  });
-  for (const client of lobbies) {
-    if (client.readyState === 1) client.send(payload);
-  }
+  if (broadcastTimer) return; // Ya hay un envío programado, no acumulamos otro
+
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    if (lobbies.size === 0) return;
+
+    const payload = JSON.stringify({
+      type: 'device_list',
+      devices: Array.from(devices.keys())
+    });
+
+    for (const client of lobbies) {
+      if (client.readyState === 1) client.send(payload);
+    }
+  }, 500);
 }
 
 wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
   const { query } = url.parse(req.url, true);
   const { id, role } = query;
 
@@ -236,6 +280,24 @@ wss.on('connection', (ws, req) => {
       }
     });
   }
+});
+
+// --- HEARTBEAT (DETECTA CORTES ABRUPTOS DE LUZ O 4G) ---
+const HEARTBEAT_INTERVAL = 30000; // Revisa cada 30 segundos
+
+const heartbeatTimer = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) {
+      return ws.terminate(); // Dispara el evento 'close', borra el equipo y actualiza el lobby
+    }
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, HEARTBEAT_INTERVAL);
+
+wss.on('close', () => {
+  clearInterval(heartbeatTimer);
+  clearInterval(apkCleanupTimer);
 });
 
 server.listen(PORT, () => {
