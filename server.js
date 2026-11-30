@@ -358,24 +358,30 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // Si había una conexión previa, la cerramos (solo avisamos "session_taken_over" si era otro usuario)
+    // Si había una conexión previa, la desplazamos primero en el Map
+    viewers.set(id, ws);
+    console.log(`[VISOR] Conectado a: ${id}${force ? ' (forzado)' : ''}`);
+
     if (existingViewer && existingViewer !== ws) {
-      if (existingViewer.readyState === 1) {
-        if (!isSameClient) {
-          existingViewer.send(JSON.stringify({ type: 'session_taken_over' }));
-        }
-        existingViewer.close(4002, isSameClient ? 'Reconexión del mismo visor' : 'Sesión tomada por otro visor');
-      }
       const device = devices.get(id);
       if (device && device.readyState === 1) {
         device.send(JSON.stringify({ type: 'bye' }));
       }
+      if (existingViewer.readyState === 1) {
+        if (!isSameClient) {
+          existingViewer.send(JSON.stringify({ type: 'session_taken_over' }), () => {
+            existingViewer.close(4002, 'Sesión tomada por otro visor');
+          });
+        } else {
+          existingViewer.close(4002, 'Reconexión del mismo visor');
+        }
+      }
     }
 
-    viewers.set(id, ws);
-    console.log(`[VISOR] Conectado a: ${id}${force ? ' (forzado)' : ''}`);
-
     ws.on('message', (data) => {
+      // Si este visor ya fue desplazado por otro, ignoramos sus mensajes tardíos
+      if (viewers.get(id) !== ws) return;
+
       const text = data.toString();
       const device = devices.get(id);
       if (device && device.readyState === 1) {
@@ -384,9 +390,7 @@ wss.on('connection', (ws, req) => {
 
       // Libera el dispositivo al instante al recibir bye, sin esperar el cierre TCP
       if (text === '{type:bye}' || text.includes('"bye"')) {
-        if (viewers.get(id) === ws) {
-          viewers.delete(id);
-        }
+        viewers.delete(id);
       }
     });
 
