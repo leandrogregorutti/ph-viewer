@@ -40,6 +40,7 @@ cleanupOldApks();
 const apkCleanupTimer = setInterval(cleanupOldApks, APK_CLEANUP_INTERVAL);
 
 const devices = new Map();
+const deviceVersions = new Map();
 const viewers = new Map();
 const lobbies = new Set();
 const pendingHttp = new Map();
@@ -61,6 +62,7 @@ const server = http.createServer((req, res) => {
   // 1. Subida de APK por bloques (evita límite de 100 MB de Cloudflare y no usa Base64)
   const uploadMatch = pathname.match(/^\/apk-upload\/([^/]+)$/);
   if (uploadMatch && req.method === 'POST') {
+    
     const deviceId = decodeURIComponent(uploadMatch[1]);
     const uploadId = (parsedUrl.searchParams.get('uploadId') || '').replace(/[^a-zA-Z0-9_-]/g, '');
     const chunkIndex = parseInt(parsedUrl.searchParams.get('chunkIndex') || '0', 10);
@@ -71,6 +73,10 @@ const server = http.createServer((req, res) => {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Dispositivo no conectado' }));
       return;
+    }
+
+    if (chunkIndex === 0) {
+      deviceWs.send(JSON.stringify({ type: 'apk_updating' }));
     }
 
     const filePath = path.join(APK_TMP_DIR, `${uploadId}.apk`);
@@ -120,6 +126,75 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+
+  // 2b. Subida de archivos grandes por bloques (mismo sistema que APK)
+  const fileUploadMatch = pathname.match(/^\/file-upload\/([^/]+)$/);
+  if (fileUploadMatch && req.method === 'POST') {
+    const deviceId = decodeURIComponent(fileUploadMatch[1]);
+    const uploadId = (parsedUrl.searchParams.get('uploadId') || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const chunkIndex = parseInt(parsedUrl.searchParams.get('chunkIndex') || '0', 10);
+    const totalChunks = parseInt(parsedUrl.searchParams.get('totalChunks') || '1', 10);
+    const rawName = parsedUrl.searchParams.get('fileName') || 'archivo';
+    const safeFileName = path.basename(rawName).replace(/[<>:"/\\|?*]/g, '_');
+
+    const deviceWs = devices.get(deviceId);
+    if (!deviceWs || deviceWs.readyState !== 1) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Dispositivo no conectado' }));
+      return;
+    }
+
+    const filePath = path.join(APK_TMP_DIR, `file_${uploadId}.tmp`);
+    const writeStream = fs.createWriteStream(filePath, { flags: chunkIndex === 0 ? 'w' : 'a' });
+
+    req.pipe(writeStream);
+
+    writeStream.on('finish', () => {
+      if (chunkIndex === totalChunks - 1) {
+        const proto = req.headers['x-forwarded-proto'] || 'http';
+        const downloadUrl = `${proto}://${req.headers.host}/file-download/${uploadId}`;
+
+        console.log(`[FILE] Subida completa (${safeFileName}). Enviando URL a ${deviceId}`);
+        deviceWs.send(JSON.stringify({
+          type: 'download_file_url',
+          url: downloadUrl,
+          fileName: safeFileName
+        }));
+
+        // Borrar archivo temporal a los 15 minutos
+        setTimeout(() => fs.unlink(filePath, () => {}), 15 * 60 * 1000);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, chunkIndex }));
+    });
+
+    writeStream.on('error', (err) => {
+      console.error('[FILE] Error guardando bloque:', err);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Error guardando archivo' }));
+    });
+    return;
+  }
+
+  // 2c. Descarga directa del archivo por streaming para Android
+  const fileDownloadMatch = pathname.match(/^\/file-download\/([a-zA-Z0-9_-]+)$/);
+  if (fileDownloadMatch && req.method === 'GET') {
+    const filePath = path.join(APK_TMP_DIR, `file_${fileDownloadMatch[1]}.tmp`);
+    if (!fs.existsSync(filePath)) {
+      res.writeHead(404);
+      res.end('Archivo no encontrado');
+      return;
+    }
+    const stat = fs.statSync(filePath);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': stat.size
+    });
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+  
   // 3. Proxy HTTP liviano (/api/<DEVICE_ID>/...) para getArchivos, descargarArchivo, etc.
   const match = req.url.match(/^\/api\/([^/]+)(\/.*)?$/);
   if (!match) {
@@ -173,18 +248,22 @@ const wss = new WebSocketServer({
 
 let broadcastTimer = null;
 
+function buildDeviceListPayload() {
+  return JSON.stringify({
+    type: 'device_list',
+    devices: Array.from(devices.keys()),
+    versions: Object.fromEntries(deviceVersions)
+  });
+}
+
 function broadcastDeviceList() {
-  if (broadcastTimer) return; // Ya hay un envío programado, no acumulamos otro
+  if (broadcastTimer) return;
 
   broadcastTimer = setTimeout(() => {
     broadcastTimer = null;
     if (lobbies.size === 0) return;
 
-    const payload = JSON.stringify({
-      type: 'device_list',
-      devices: Array.from(devices.keys())
-    });
-
+    const payload = buildDeviceListPayload();
     for (const client of lobbies) {
       if (client.readyState === 1) client.send(payload);
     }
@@ -202,7 +281,7 @@ wss.on('connection', (ws, req) => {
 
   if (role === 'lobby') {
     lobbies.add(ws);
-    ws.send(JSON.stringify({ type: 'device_list', devices: Array.from(devices.keys()) }));
+    ws.send(buildDeviceListPayload());
     ws.on('close', () => lobbies.delete(ws));
     return;
   }
@@ -216,7 +295,12 @@ wss.on('connection', (ws, req) => {
     const previous = devices.get(id);
     if (previous && previous !== ws) previous.terminate();
     devices.set(id, ws);
-    console.log(`[ANDROID] Conectado: ${id}`);
+
+    const version = (query.version || '').trim();
+    if (version) deviceVersions.set(id, version);
+    else deviceVersions.delete(id);
+
+    console.log(`[ANDROID] Conectado: ${id}${version ? ` (${version})` : ''}`);
     broadcastDeviceList();
 
     ws.on('message', (data) => {
@@ -253,14 +337,38 @@ wss.on('connection', (ws, req) => {
     ws.on('close', () => {
       if (devices.get(id) === ws) {
         devices.delete(id);
+        deviceVersions.delete(id);
         console.log(`[ANDROID] Desconectado: ${id}`);
         broadcastDeviceList();
       }
     });
 
   } else if (role === 'viewer') {
+    const force = query.force === '1';
+    const existingViewer = viewers.get(id);
+
+    // Si ya hay un visor activo y no se pidió forzar, avisamos y cerramos este intento
+    if (existingViewer && existingViewer.readyState === 1 && !force) {
+      ws.send(JSON.stringify({ type: 'viewer_busy' }));
+      ws.close(4001, 'Dispositivo ocupado por otro visor');
+      return;
+    }
+
+    // Si se forzó el ingreso, notificamos y desconectamos al visor anterior
+    if (existingViewer && existingViewer !== ws) {
+      if (existingViewer.readyState === 1) {
+        existingViewer.send(JSON.stringify({ type: 'session_taken_over' }));
+        existingViewer.close(4002, 'Sesión tomada por otro visor');
+      }
+      // Avisamos a Android que cierre el WebRTC anterior antes de recibir el nuevo join
+      const device = devices.get(id);
+      if (device && device.readyState === 1) {
+        device.send(JSON.stringify({ type: 'bye' }));
+      }
+    }
+
     viewers.set(id, ws);
-    console.log(`[VISOR] Conectado a: ${id}`);
+    console.log(`[VISOR] Conectado a: ${id}${force ? ' (forzado)' : ''}`);
 
     ws.on('message', (data) => {
       const device = devices.get(id);
