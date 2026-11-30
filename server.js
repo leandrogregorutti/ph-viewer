@@ -401,7 +401,7 @@ wss.on('connection', (ws, req) => {
       }
     });
   }
-
+});
 // --- HEARTBEAT (DETECTA CORTES ABRUPTOS DE LUZ O 4G) ---
 const HEARTBEAT_INTERVAL = 30000; // Revisa cada 30 segundos
 
